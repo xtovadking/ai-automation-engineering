@@ -11,6 +11,8 @@ jobs:
     name: Import workflows and test simulated lead lifecycle
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    env:
+      EAAP_N8N_TEST_VERSION: "1.123.111"
     defaults:
       run:
         shell: bash
@@ -50,6 +52,18 @@ jobs:
         working-directory: eaap-validation/eaap-companion
         run: |
           python scripts/configure.py
+          # v0.9.0 ships 1.123.0, which has a workflow-history import regression.
+          # Test a maintained 1.123 patch release; never mutate the published ZIP.
+          python - <<'PYENV'
+          import os
+          from pathlib import Path
+          path = Path(".env")
+          original = "N8N_IMAGE=docker.n8n.io/n8nio/n8n:1.123.0"
+          image = "docker.n8n.io/n8nio/n8n:" + os.environ["EAAP_N8N_TEST_VERSION"]
+          lines = path.read_text().splitlines()
+          assert lines.count(original) == 1, "Unexpected original image pin"
+          path.write_text("\n".join("N8N_IMAGE=" + image if line == original else line for line in lines) + "\n")
+          PYENV
           set -a
           source .env
           set +a
@@ -72,15 +86,36 @@ jobs:
           python -m database.setup_checkpoints
 
 
-      - name: Start gateway and n8n main
+      - name: Start patched n8n main and record exact image
         working-directory: eaap-validation/eaap-companion
         run: |
-          docker compose up -d --build --wait gateway
-          curl -fsS http://127.0.0.1:8000/ready
+          docker compose pull n8n
           docker compose up -d n8n
           curl -fsS --retry 40 --retry-connrefused --retry-all-errors --retry-delay 3 --max-time 5 \
             http://127.0.0.1:5678/healthz/readiness
-          docker compose exec -T n8n n8n --version
+          version="$(docker compose exec -T n8n n8n --version | tail -n 1 | tr -d '\r')"
+          test "$version" = "$EAAP_N8N_TEST_VERSION"
+          image="$(docker compose images -q n8n)"
+          docker image inspect "$image" --format '{{json .RepoDigests}}' > reports/n8n-ci/n8n-image-digests.json
+          python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path("reports/n8n-ci")
+          digest = json.loads((root / "n8n-image-digests.json").read_text())
+          assert digest and all("@sha256:" in item for item in digest)
+          evidence = {
+              "package_release": "v0.9.0",
+              "package_sha256": hashlib.file_digest(
+                  (Path(os.environ["RUNNER_TEMP"]) / "eaap.zip").open("rb"), "sha256").hexdigest(),
+              "original_n8n_version": "1.123.0",
+              "tested_n8n_version": os.environ["EAAP_N8N_TEST_VERSION"],
+              "n8n_image_digests": digest,
+              "mode": "simulated",
+              "github_run_id": os.environ["GITHUB_RUN_ID"],
+              "github_sha": os.environ["GITHUB_SHA"],
+          }
+          (root / "test-runtime.json").write_text(json.dumps(evidence, indent=2))
+          PY
 
       - name: Provision isolated credentials and import all workflow exports
         working-directory: eaap-validation/eaap-companion
@@ -134,11 +169,77 @@ jobs:
           docker compose exec -T n8n n8n import:workflow --separate --input=/tmp/eaap-ci/workflows
           docker compose exec -T --user root n8n rm -rf /tmp/eaap-ci
           rm -rf "$RUNNER_TEMP/eaap-n8n-import"
-          # Activate only the two baseline entry points using the pinned n8n 1.x CLI.
+
+      - name: Check imported versions and workflow history before activation
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          set -a
+          source .env
+          set +a
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          import psycopg
+          from psycopg.conninfo import make_conninfo
+          root = Path("reports/n8n-ci")
+          expected = json.loads((root / "import-targets.json").read_text())
+          dsn = make_conninfo(os.environ["EAAP_MIGRATION_DSN"], dbname="n8n")
+          with psycopg.connect(dsn, connect_timeout=5) as db:
+              rows = db.execute("""
+                  SELECT w.id, w.name, w.active, w."versionId",
+                         w."activeVersionId", h."workflowId"
+                  FROM workflow_entity w
+                  LEFT JOIN workflow_history h
+                    ON h."versionId" = w."versionId"
+                  ORDER BY w.name
+              """).fetchall()
+          (root / "workflow-version-history.json").write_text(json.dumps(rows, default=str, indent=2))
+          assert len(rows) == 12, f"Expected 12 imported workflows, found {len(rows)}"
+          assert {r[1]: r[0] for r in rows} == expected, "Imported workflow IDs do not match"
+          invalid = [r[1] for r in rows if r[2] or not r[3] or r[4] is not None or r[5] != r[0]]
+          assert not invalid, "Missing or invalid imported workflow history: " + ", ".join(invalid)
+          print("All 12 workflows have valid version history and remain inactive.")
+          PY
+
+      - name: Start and verify gateway
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          docker compose up -d --build --wait gateway
+          curl -fsS http://127.0.0.1:8000/ready
+
+      - name: Activate only the lead intake and dispatcher
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          set -a
+          source .env
+          set +a
+          # Use n8n's supported CLI; do not modify internal version history manually.
           for workflow in lead_intake business_orchestrator; do
             id="$(python -c 'import json,sys; print(json.load(open("reports/n8n-ci/import-targets.json"))[sys.argv[1]])' "$workflow")"
             docker compose exec -T n8n n8n update:workflow --id="$id" --active=true
           done
+          python - <<'PY'
+          import os, json
+          from pathlib import Path
+          import psycopg
+          from psycopg.conninfo import make_conninfo
+          root = Path("reports/n8n-ci")
+          dsn = make_conninfo(os.environ["EAAP_MIGRATION_DSN"], dbname="n8n")
+          with psycopg.connect(dsn, connect_timeout=5) as db:
+              rows = db.execute("""
+                  SELECT w.name,w.active,w."activeVersionId",h."workflowId",w.id
+                  FROM workflow_entity w LEFT JOIN workflow_history h
+                    ON h."versionId"=w."activeVersionId"
+                  ORDER BY w.name
+              """).fetchall()
+          (root / "workflow-activation.json").write_text(json.dumps(rows, default=str, indent=2))
+          assert {r[0] for r in rows if r[1]} == {"lead_intake", "business_orchestrator"}
+          assert all(r[2] and r[3] == r[4] for r in rows if r[1]), "Invalid active workflow version"
+          PY
+
+      - name: Restart n8n and verify two queue workers
+        working-directory: eaap-validation/eaap-companion
+        run: |
           docker compose restart n8n
           docker compose up -d --scale n8n-worker=2 n8n-worker
           curl -fsS --retry 40 --retry-connrefused --retry-all-errors --retry-delay 3 --max-time 5 \
@@ -153,9 +254,13 @@ jobs:
               fi
               sleep 3
             done
-            test "$ready" = yes
+            if [ "$ready" != yes ]; then
+              echo "::error::n8n worker $worker readiness failed"
+              exit 1
+            fi
             echo "Worker $worker readiness passed"
           done
+          docker compose ps n8n n8n-worker > reports/n8n-ci/queue-services.txt
 
       - name: Verify queued lead intake and simulated authorized CRM lifecycle
         working-directory: eaap-validation/eaap-companion
@@ -199,7 +304,7 @@ jobs:
                   if predicate(result):
                       return result
                   time.sleep(2)
-              raise AssertionError(label + ": expected state not observed")
+              raise AssertionError(label + ": expected state not observed within " + str(seconds) + " seconds")
 
           # Verify imports in the actual n8n database, rather than trusting CLI output.
           imported = query("SELECT id,name,active FROM workflow_entity", connection=n8n_dsn)
@@ -230,7 +335,7 @@ jobs:
                            (event_id,))
               assert len(rows) == 1
               row = rows[0]
-              assert row[0] != "failed", "Persistent event failed"
+              assert row[0] != "failed", f"Persistent event failed: {event_id}, execution={row[2]}, attempts={row[1]}"
               return row
           pending = until(current, lambda r:r[0]=="awaiting_approval", "Lead preparation")
           assert pending[1] == 1 and pending[2] and pending[3]["processing_stage"] == "prepared"
@@ -277,6 +382,13 @@ jobs:
           results = until(successes, lambda r:r.get("lead_intake",0)>=4 and r.get("business_orchestrator",0)>=2,
                           "Persisted n8n executions", seconds=60)
           evidence("n8n-executions", results)
+          evidence("verification-summary", {
+              "scope": "isolated simulated n8n lead intake, approval and CRM lifecycle",
+              "mode": "simulated",
+              "n8n_version": os.environ["EAAP_N8N_TEST_VERSION"],
+              "live_acceptance": "not_run",
+              "result": "passed",
+          })
           print("Selected queued simulated lead lifecycle passed. Live acceptance remains pending.")
           PY
 
@@ -286,7 +398,7 @@ jobs:
           cd "$GITHUB_WORKSPACE/eaap-validation/eaap-companion" || exit 0
           if [ -f .env ]; then
             docker compose ps -a
-            docker compose logs --tail=60 n8n n8n-worker gateway
+            docker compose logs --tail=100 n8n n8n-worker gateway
           fi
 
       - name: Retain isolated verification evidence
