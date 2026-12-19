@@ -25,7 +25,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download v0.9.0 --repo "$GITHUB_REPOSITORY" \
-            --pattern '*.zip' --output "$RUNNER_TEMP/eaap.zip"
+            --pattern 'EAAP.Companion.Repository.zip' --output "$RUNNER_TEMP/eaap.zip"
           printf '%s  %s\n' \
             '0c377f8ef0bb70ca81f32877b6a416db2eceff834ee66019013fb9fbba598e70' \
             "$RUNNER_TEMP/eaap.zip" | sha256sum -c -
