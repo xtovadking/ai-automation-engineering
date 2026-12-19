@@ -1,3 +1,9 @@
+## Get the Book
+
+AI Automation Engineering by Xto Vadking is now available on Amazon.
+
+- [Kindle Edition](https://www.amazon.com/dp/B0HWX5B2L4)
+
 # AI Automation Engineering
 
 Official companion repository for **AI Automation Engineering** by **Xto Vadking**.
