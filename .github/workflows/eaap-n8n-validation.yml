@@ -116,7 +116,7 @@ jobs:
           for path in sorted(Path("workflows/n8n").glob("*.json")):
               workflow = json.loads(path.read_text())
               assert not workflow["active"]
-              workflow["id"] = uuid5(NAMESPACE_URL, "workflow:" + workflow["name"]).hex[:16]
+              workflow["versionId"] = str(uuid5(NAMESPACE_URL, "version:" + workflow["name"]))
               target[workflow["name"]] = workflow["id"]
               for node in workflow["nodes"]:
                   for credential in node.get("credentials", {}).values():
