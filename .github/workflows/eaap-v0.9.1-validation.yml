@@ -1,0 +1,463 @@
+name: EAAP v0.9.1 n8n queue verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Import workflows and test simulated lead lifecycle
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      EAAP_N8N_TEST_VERSION: "1.123.111"
+      EAAP_N8N_TEST_IMAGE: "docker.n8n.io/n8nio/n8n:1.123.111@sha256:eef9abd1c71fa18b0abf516d0cdfd664f70509eb59d3d281735e4b885df7829c"
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download and verify published package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.9.1 --repo "$GITHUB_REPOSITORY" \
+            --pattern 'EAAP-Companion-Repository-v0.9.1.zip' --output "$RUNNER_TEMP/eaap.zip"
+          printf '%s  %s\n' \
+            'c20142020dce51b3f2091c68309534bbf3d5fa4e796aa01a620d3dee9eec48c5' \
+            "$RUNNER_TEMP/eaap.zip" | sha256sum -c -
+          mkdir -p "$GITHUB_WORKSPACE/eaap-validation"
+          unzip -q "$RUNNER_TEMP/eaap.zip" -d "$GITHUB_WORKSPACE/eaap-validation"
+          test "$(cat "$GITHUB_WORKSPACE/eaap-validation/eaap-companion/VERSION")" = 0.9.1
+
+      - name: Local rules and contract tests
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          mkdir -p reports/n8n-ci
+          # The gateway image build below installs the complete manifest.
+          # Avoid installing the large embedding stack twice on this runner.
+          grep -v '^sentence-transformers==' requirements.txt > "$RUNNER_TEMP/host-requirements.txt"
+          python -m pip install -r "$RUNNER_TEMP/host-requirements.txt"
+          python -m pip check
+          python scripts/verify_static.py | tee reports/n8n-ci/static.txt
+          python -m unittest tests.test_local_unittest -v 2>&1 | tee reports/n8n-ci/unittest.txt
+          python -m pytest -q tests/test_contracts.py tests/test_api_client.py \
+            tests/test_document_validation.py --junitxml=reports/n8n-ci/unit.xml
+
+      - name: Initialize isolated PostgreSQL and Redis
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          python scripts/configure.py
+          set -a
+          source .env
+          set +a
+          test "$EAAP_ENV" = development
+          test "$N8N_IMAGE" = "$EAAP_N8N_TEST_IMAGE"
+          test "$EAAP_INTEGRATION_MODE" = simulated
+          while IFS='=' read -r key value; do
+            case "$key" in
+              *PASSWORD|*KEY|*SECRET|*DSN)
+                printf '::add-mask::%s\n' "$value" ;;
+            esac
+          done < .env
+          docker compose config --quiet
+          docker compose up -d --wait postgres redis
+          test "$(docker compose exec -T redis redis-cli ping | tr -d '\r')" = PONG
+          python -m database.init_roles
+          python -m database.migrate
+          python -m database.migrate
+          python scripts/seed_demo.py
+          export EAAP_CHECKPOINT_SETUP_DSN="${EAAP_CHECKPOINT_SETUP_DSN/@postgres:/@127.0.0.1:}"
+          python -m database.setup_checkpoints
+
+
+      - name: Start packaged n8n main and verify exact image
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          docker compose pull n8n
+          docker compose up -d n8n
+          curl -fsS --retry 40 --retry-connrefused --retry-all-errors --retry-delay 3 --max-time 5 \
+            http://127.0.0.1:5678/healthz/readiness
+          version="$(docker compose exec -T n8n n8n --version | tail -n 1 | tr -d '\r')"
+          test "$version" = "$EAAP_N8N_TEST_VERSION"
+          image="$(docker compose images -q n8n)"
+          docker image inspect "$image" --format '{{json .RepoDigests}}' > reports/n8n-ci/n8n-image-digests.json
+          python - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path("reports/n8n-ci")
+          digest = json.loads((root / "n8n-image-digests.json").read_text())
+          assert "docker.n8n.io/n8nio/n8n@" + os.environ["EAAP_N8N_TEST_IMAGE"].split("@")[1] in digest, "Unexpected running n8n image digest"
+          evidence = {
+              "package_release": "v0.9.1",
+              "package_sha256": hashlib.file_digest(
+                  (Path(os.environ["RUNNER_TEMP"]) / "eaap.zip").open("rb"), "sha256").hexdigest(),
+              "packaged_n8n_version": "1.123.111",
+              "tested_n8n_version": os.environ["EAAP_N8N_TEST_VERSION"],
+              "n8n_image_digests": digest,
+              "mode": "simulated",
+              "staged_import_compatibility": [],
+              "credential_provisioning": "synthetic local credentials with packaged reference IDs",
+              "github_run_id": os.environ["GITHUB_RUN_ID"],
+              "github_sha": os.environ["GITHUB_SHA"],
+          }
+          (root / "test-runtime.json").write_text(json.dumps(evidence, indent=2))
+          PY
+
+      - name: Provision isolated credentials and import all workflow exports
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          set -a
+          source .env
+          set +a
+          test "$EAAP_INTEGRATION_MODE" = simulated
+          python - <<'PY'
+          import json, os, secrets, shutil
+          from pathlib import Path
+          from uuid import NAMESPACE_URL, uuid5
+
+          directory = Path(os.environ["RUNNER_TEMP"]) / "eaap-n8n-import"
+          (directory / "workflows").mkdir(parents=True)
+          values = {
+              "EAAP Intake": os.environ["EAAP_N8N_KEY"],
+              "EAAP Gateway": os.environ["EAAP_GATEWAY_KEY"],
+              "EAAP Worker": os.environ["EAAP_WORKER_KEY"],
+              "EAAP Reviewer": os.environ["EAAP_REVIEWER_KEY"],
+              # No operator identity is provisioned or authorized in this test.
+              "EAAP Operator": secrets.token_hex(32),
+          }
+          ids = {name: uuid5(NAMESPACE_URL, "credential:" + name).hex[:16]
+                 for name in values}
+          credentials = [
+              {"id": ids[name], "name": name, "type": "httpHeaderAuth",
+               "data": {"name": "X-EAAP-Key", "value": value}}
+              for name, value in values.items()
+          ]
+          (directory / "credentials.json").write_text(json.dumps(credentials))
+          target = {}
+          webhooks = []
+          for path in sorted(Path("workflows/n8n").glob("*.json")):
+              workflow = json.loads(path.read_text())
+              assert not workflow["active"]
+              assert workflow["id"] == uuid5(NAMESPACE_URL, "workflow:" + workflow["name"]).hex[:16]
+              assert workflow["versionId"] == str(uuid5(NAMESPACE_URL, "version:" + workflow["name"]))
+              target[workflow["name"]] = workflow["id"]
+              for node in workflow["nodes"]:
+                  # Metadata must be present in the package; never patch workflow content in CI.
+                  if node["type"] == "n8n-nodes-base.webhook":
+                      assert node["webhookId"] == str(uuid5(NAMESPACE_URL,
+                          "webhook:" + workflow["name"] + ":" + node["id"]))
+                      webhooks.append({
+                          "workflow_id": workflow["id"],
+                          "node": node["name"],
+                          "webhook_id": node["webhookId"],
+                          "method": node["parameters"]["httpMethod"],
+                          "path": node["parameters"]["path"],
+                      })
+                  for credential in node.get("credentials", {}).values():
+                      assert credential["id"] == ids[credential["name"]]
+              shutil.copyfile(path, directory / "workflows" / path.name)
+          assert len(target) == 12
+          assert len(webhooks) == 1, "Unexpected number of published webhook nodes"
+          assert webhooks[0]["workflow_id"] == target["lead_intake"]
+          assert webhooks[0]["path"] == "eaap/v1/leads" and webhooks[0]["method"] == "POST"
+          Path("reports/n8n-ci/import-targets.json").write_text(json.dumps(target, indent=2))
+          Path("reports/n8n-ci/expected-webhooks.json").write_text(json.dumps(webhooks, indent=2))
+          # The staged credentials contain temporary synthetic secrets only.
+          # Keep them outside reports, and allow the unprivileged container to read them.
+          (directory / "credentials.json").chmod(0o644)
+          PY
+          docker compose cp "$RUNNER_TEMP/eaap-n8n-import" n8n:/tmp/eaap-ci
+          docker compose exec -T n8n n8n import:credentials --input=/tmp/eaap-ci/credentials.json
+          docker compose exec -T n8n n8n import:workflow --separate --input=/tmp/eaap-ci/workflows
+          docker compose exec -T --user root n8n rm -rf /tmp/eaap-ci
+          rm -rf "$RUNNER_TEMP/eaap-n8n-import"
+
+      - name: Check imported versions and workflow history before activation
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          set -a
+          source .env
+          set +a
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          import psycopg
+          from psycopg.conninfo import make_conninfo
+          root = Path("reports/n8n-ci")
+          expected = json.loads((root / "import-targets.json").read_text())
+          dsn = make_conninfo(os.environ["EAAP_MIGRATION_DSN"], dbname="n8n")
+          with psycopg.connect(dsn, connect_timeout=5) as db:
+              rows = db.execute("""
+                  SELECT w.id, w.name, w.active, w."versionId",
+                         w."activeVersionId", h."workflowId"
+                  FROM workflow_entity w
+                  LEFT JOIN workflow_history h
+                    ON h."versionId" = w."versionId"
+                  ORDER BY w.name
+              """).fetchall()
+              # Verify the metadata survived import in both the workflow entity and its version history.
+              webhook = json.loads((root / "expected-webhooks.json").read_text())[0]
+              copies = db.execute("""
+                  SELECT w.nodes, h.nodes
+                  FROM workflow_entity w
+                  JOIN workflow_history h ON h."versionId" = w."versionId"
+                  WHERE w.id = %s
+              """, (webhook["workflow_id"],)).fetchall()
+          (root / "workflow-version-history.json").write_text(json.dumps(rows, default=str, indent=2))
+          assert len(rows) == 12, f"Expected 12 imported workflows, found {len(rows)}"
+          assert {r[1]: r[0] for r in rows} == expected, "Imported workflow IDs do not match"
+          invalid = [r[1] for r in rows if r[2] or not r[3] or r[4] is not None or r[5] != r[0]]
+          assert not invalid, "Missing or invalid imported workflow history: " + ", ".join(invalid)
+          print("All 12 workflows have valid version history and remain inactive.")
+          assert len(copies) == 1, "Lead webhook version is missing"
+          for node_data in copies[0]:
+              nodes = json.loads(node_data) if isinstance(node_data, str) else node_data
+              matches = [n for n in nodes if n["name"] == webhook["node"]]
+              assert len(matches) == 1 and matches[0].get("webhookId") == webhook["webhook_id"], "Webhook identity missing after import"
+              assert matches[0]["parameters"]["path"] == webhook["path"]
+              assert matches[0]["parameters"]["httpMethod"] == webhook["method"]
+              assert matches[0]["parameters"]["authentication"] == "headerAuth"
+          print("Lead webhook identity and authentication configuration verified in both stored versions.")
+          PY
+
+      - name: Start and verify gateway
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          docker compose up -d --build --wait gateway
+          curl -fsS http://127.0.0.1:8000/ready
+
+      - name: Activate only the lead intake and dispatcher
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          set -a
+          source .env
+          set +a
+          # Use n8n's supported CLI; do not modify internal version history manually.
+          for workflow in lead_intake business_orchestrator; do
+            id="$(python -c 'import json,sys; print(json.load(open("reports/n8n-ci/import-targets.json"))[sys.argv[1]])' "$workflow")"
+            docker compose exec -T n8n n8n update:workflow --id="$id" --active=true
+          done
+          python - <<'PY'
+          import os, json
+          from pathlib import Path
+          import psycopg
+          from psycopg.conninfo import make_conninfo
+          root = Path("reports/n8n-ci")
+          dsn = make_conninfo(os.environ["EAAP_MIGRATION_DSN"], dbname="n8n")
+          with psycopg.connect(dsn, connect_timeout=5) as db:
+              rows = db.execute("""
+                  SELECT w.name,w.active,w."activeVersionId",h."workflowId",w.id
+                  FROM workflow_entity w LEFT JOIN workflow_history h
+                    ON h."versionId"=w."activeVersionId"
+                  ORDER BY w.name
+              """).fetchall()
+          (root / "workflow-activation.json").write_text(json.dumps(rows, default=str, indent=2))
+          assert {r[0] for r in rows if r[1]} == {"lead_intake", "business_orchestrator"}
+          assert all(r[2] and r[3] == r[4] for r in rows if r[1]), "Invalid active workflow version"
+          PY
+
+      - name: Restart n8n and verify two queue workers
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          docker compose restart n8n
+          docker compose up -d --scale n8n-worker=2 n8n-worker
+          curl -fsS --retry 40 --retry-connrefused --retry-all-errors --retry-delay 3 --max-time 5 \
+            http://127.0.0.1:5678/healthz/readiness
+          for worker in 1 2; do
+            ready=no
+            for attempt in $(seq 1 40); do
+              if docker compose exec -T --index "$worker" n8n-worker node -e \
+                'fetch("http://127.0.0.1:5678/healthz/readiness").then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))'; then
+                ready=yes
+                break
+              fi
+              sleep 3
+            done
+            if [ "$ready" != yes ]; then
+              echo "::error::n8n worker $worker readiness failed"
+              exit 1
+            fi
+            echo "Worker $worker readiness passed"
+          done
+          docker compose ps n8n n8n-worker > reports/n8n-ci/queue-services.txt
+
+      - name: Verify queued lead intake and simulated authorized CRM lifecycle
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          set -a
+          source .env
+          set +a
+          test "$EAAP_INTEGRATION_MODE" = simulated
+          python - <<'PY'
+          import json, os, time
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          import httpx, psycopg
+          from psycopg.conninfo import make_conninfo
+
+          directory = Path("reports/n8n-ci")
+          expected = json.loads((directory / "import-targets.json").read_text())
+          dsn = os.environ["EAAP_MIGRATION_DSN"]
+          n8n_dsn = make_conninfo(dsn, dbname="n8n")
+          endpoint = "http://127.0.0.1:5678/webhook/eaap/v1/leads"
+          gateway = "http://127.0.0.1:8000"
+          fixture = json.loads(Path("tests/fixtures/lead_event.json").read_text())
+          event_id = fixture["event_id"]  # evt-1001, provisioned reviewer scope
+          intake = {"X-EAAP-Key": os.environ["EAAP_N8N_KEY"]}
+          review = {"X-EAAP-Key": os.environ["EAAP_REVIEWER_KEY"]}
+          customer = {"X-EAAP-Key": os.environ["EAAP_GATEWAY_KEY"]}
+
+          def query(sql, params=(), *, connection=dsn):
+              with psycopg.connect(connection, connect_timeout=5) as db:
+                  return db.execute(sql, params).fetchall()
+
+          def evidence(name, data):
+              (directory / (name + ".json")).write_text(
+                  json.dumps(data, default=str, indent=2) + "\n")
+              print(name + ": verified")
+
+          def until(fn, predicate, label, seconds=180):
+              deadline = time.monotonic() + seconds
+              while time.monotonic() < deadline:
+                  result = fn()
+                  if predicate(result):
+                      return result
+                  time.sleep(2)
+              raise AssertionError(label + ": expected state not observed within " + str(seconds) + " seconds")
+
+          # Verify imports in the actual n8n database, rather than trusting CLI output.
+          imported = query("SELECT id,name,active FROM workflow_entity", connection=n8n_dsn)
+          assert {name: ident for ident,name,active in imported} == expected, "Import mismatch"
+          assert {name for ident,name,active in imported if active} == {
+              "lead_intake", "business_orchestrator"}, "Unexpected active workflows"
+          evidence("workflow-imports", imported)
+
+          # A green activation flag/health endpoint is not proof of webhook registration.
+          # Verify the actual persisted registration before sending a business event.
+          webhook = json.loads((directory / "expected-webhooks.json").read_text())[0]
+          wanted = (webhook["workflow_id"], webhook["node"], webhook["method"], webhook["path"])
+          deadline = time.monotonic() + 30
+          while True:
+              registrations = query(
+                  'SELECT "workflowId",node,method,"webhookPath" FROM webhook_entity ORDER BY "workflowId",node,method,"webhookPath"',
+                  connection=n8n_dsn)
+              if registrations == [wanted] or time.monotonic() >= deadline:
+                  break
+              time.sleep(2)
+          (directory / "webhook-registrations.json").write_text(json.dumps(registrations, default=str, indent=2))
+          assert registrations == [wanted], f"Unexpected persisted webhook registrations: {registrations!r}"
+          print("Production lead webhook registration verified: POST /webhook/" + webhook["path"])
+
+          forbidden = {**fixture, "event_id": "evt-n8n-unauthorized"}
+          r = httpx.post(endpoint, json=forbidden, timeout=30)
+          (directory / "unauthorized-http-status.json").write_text(json.dumps({"status": r.status_code}))
+          assert r.status_code in (401,403), f"Unexpected unauthorized response: {r.status_code}"
+          assert query("SELECT count(*) FROM business_events WHERE event_id=%s",
+                       (forbidden["event_id"],)) == [(0,)]
+          evidence("unauthorized-webhook", {"status": r.status_code, "event_rows": 0})
+
+          def submit(_):
+              r = httpx.post(endpoint, headers=intake, json=fixture, timeout=90)
+              assert r.status_code == 200, f"Unexpected intake status: {r.status_code}"
+              assert r.json() == {"event_id": event_id, "status": "accepted"}
+              return r.status_code
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              codes = list(pool.map(submit, range(4)))
+          assert query("SELECT count(*) FROM business_events WHERE event_id=%s", (event_id,)) == [(1,)]
+          evidence("duplicate-webhooks", {"http_statuses": codes, "event_count": 1})
+
+          def current():
+              rows = query("SELECT status,attempts,execution_id,result FROM business_events WHERE event_id=%s",
+                           (event_id,))
+              assert len(rows) == 1
+              row = rows[0]
+              assert row[0] != "failed", f"Persistent event failed: {event_id}, execution={row[2]}, attempts={row[1]}"
+              return row
+          pending = until(current, lambda r:r[0]=="awaiting_approval", "Lead preparation")
+          assert pending[1] == 1 and pending[2] and pending[3]["processing_stage"] == "prepared"
+          assert query("SELECT count(*) FROM crm_operations WHERE event_id=%s", (event_id,)) == [(0,)]
+          evidence("prepared-lead", {"status": pending[0], "attempts":pending[1],
+                                    "execution_id":pending[2], "crm_operations":0})
+
+          body = {"execution_id": str(pending[2]), "decision":"approved", "comments":"Synthetic CI review"}
+          url = f"{gateway}/api/v1/leads/{event_id}/approve"
+          denied = httpx.post(url, headers=customer, json=body, timeout=30)
+          assert denied.status_code == 403, f"Unauthorized approval returned {denied.status_code}"
+          assert query("SELECT count(*) FROM lead_approvals WHERE event_id=%s", (event_id,)) == [(0,)]
+          approved = httpx.post(url, headers=review, json=body, timeout=30)
+          assert approved.status_code == 200, f"Authorized approval returned {approved.status_code}"
+          assert query("SELECT reviewer_id FROM lead_approvals WHERE event_id=%s", (event_id,)) == [
+              ("development-reviewer",)]
+          evidence("approval", {"unauthorized_status":denied.status_code,
+                               "authorized_status":approved.status_code, "reviewer":"development-reviewer"})
+
+          done = until(current, lambda r:r[0]=="completed", "Simulated approved CRM lifecycle")
+          assert done[1] == 2 and done[2] != pending[2] and done[3]["mode"] == "simulated"
+          assert done[3]["outcome"] == "completed"
+          ops = query("SELECT operation_type,status,external_id,integration_mode FROM crm_operations WHERE event_id=%s ORDER BY operation_type", (event_id,))
+          assert len(ops)==2 and {r[0] for r in ops}=={"contact","opportunity"}
+          assert all(r[1]=="completed" and r[2].startswith("sim-") and r[3]=="simulated" for r in ops)
+          calls = query("SELECT workload,status,actual_usd,provider_request_id,overrun FROM ai_requests WHERE event_id=%s", (event_id,))
+          assert len(calls)==1 and calls[0][0]=="lead_classification" and calls[0][1]=="settled"
+          assert calls[0][2] is not None and calls[0][2]>=0 and calls[0][3].startswith("sim-") and not calls[0][4]
+          budgets = query("SELECT reserved_usd,spent_usd,limit_usd FROM ai_budgets")
+          assert len(budgets)==1 and budgets[0][0]==0 and budgets[0][1]==calls[0][2] and budgets[0][1]<=budgets[0][2]
+          measures = query("SELECT outcome,verified FROM execution_measurements WHERE event_id=%s ORDER BY outcome", (event_id,))
+          assert measures==[("completed",True),("incomplete",False)]
+          audit = query("SELECT count(*) FROM security_audit WHERE actor_id='development-reviewer' AND action='lead:approve' AND resource_id=%s AND outcome='completed'", (event_id,))
+          assert audit==[(1,)]
+          evidence("simulated-crm-ai", {"event_id":event_id,"status":done[0],"execution_id":done[2],
+                  "attempts":done[1],"integration_mode":"simulated","crm_operations":ops,
+                  "ai_requests":calls,"budget":budgets,"execution_measurements":measures})
+
+          # Confirm the actual n8n production webhook and scheduled executions succeeded.
+          def successes():
+              return dict(query(
+                  'SELECT w.name,count(*) FROM execution_entity e JOIN workflow_entity w ON e."workflowId"=w.id WHERE e.status=%s GROUP BY w.name',
+                  ("success",), connection=n8n_dsn))
+          results = until(successes, lambda r:r.get("lead_intake",0)>=4 and r.get("business_orchestrator",0)>=2,
+                          "Persisted n8n executions", seconds=60)
+          evidence("n8n-executions", results)
+          evidence("verification-summary", {
+              "scope": "isolated simulated n8n lead intake, approval and CRM lifecycle",
+              "mode": "simulated",
+              "n8n_version": os.environ["EAAP_N8N_TEST_VERSION"],
+              "live_acceptance": "not_run",
+              "result": "passed",
+          })
+          print("Selected queued simulated lead lifecycle passed. Live acceptance remains pending.")
+          PY
+
+      - name: Show service diagnostics on failure
+        if: failure()
+        run: |
+          cd "$GITHUB_WORKSPACE/eaap-validation/eaap-companion" || exit 0
+          if [ -f .env ]; then
+            docker compose ps -a
+            docker compose logs --tail=100 n8n n8n-worker gateway
+          fi
+
+      - name: Retain isolated verification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eaap-v0.9.1-n8n-queue-verification
+          path: eaap-validation/eaap-companion/reports/n8n-ci/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Remove temporary test infrastructure
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP/eaap-n8n-import"
+          cd "$GITHUB_WORKSPACE/eaap-validation/eaap-companion" || exit 0
+          if [ -f .env ]; then
+            docker compose down -v --remove-orphans
+          fi
