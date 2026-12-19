@@ -132,7 +132,7 @@ jobs:
           docker compose cp "$RUNNER_TEMP/eaap-n8n-import" n8n:/tmp/eaap-ci
           docker compose exec -T n8n n8n import:credentials --input=/tmp/eaap-ci/credentials.json
           docker compose exec -T n8n n8n import:workflow --separate --input=/tmp/eaap-ci/workflows
-          docker compose exec -T n8n rm -rf /tmp/eaap-ci
+          docker compose exec -T --user root n8n rm -rf /tmp/eaap-ci
           rm -rf "$RUNNER_TEMP/eaap-n8n-import"
           # Activate only the two baseline entry points using the pinned n8n 1.x CLI.
           for workflow in lead_intake business_orchestrator; do
