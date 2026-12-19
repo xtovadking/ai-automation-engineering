@@ -1,0 +1,147 @@
+name: EAAP v0.9.0 isolated verification
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Test published companion in isolation
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download and verify published package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.9.0 --repo "$GITHUB_REPOSITORY" \
+            --pattern '*.zip' --output "$RUNNER_TEMP/eaap.zip"
+          printf '%s  %s\n' \
+            '0c377f8ef0bb70ca81f32877b6a416db2eceff834ee66019013fb9fbba598e70' \
+            "$RUNNER_TEMP/eaap.zip" | sha256sum -c -
+          mkdir -p "$GITHUB_WORKSPACE/eaap-validation"
+          unzip -q "$RUNNER_TEMP/eaap.zip" -d "$GITHUB_WORKSPACE/eaap-validation"
+
+      - name: Local rules and contract tests
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          mkdir -p reports/ci
+          # The gateway image build below installs the complete manifest.
+          # Avoid installing the large embedding stack twice on this runner.
+          grep -v '^sentence-transformers==' requirements.txt > "$RUNNER_TEMP/host-requirements.txt"
+          python -m pip install -r "$RUNNER_TEMP/host-requirements.txt"
+          python -m pip check
+          python scripts/verify_static.py | tee reports/ci/static.txt
+          python -m unittest tests.test_local_unittest -v 2>&1 | tee reports/ci/unittest.txt
+          python -m pytest -q tests/test_contracts.py tests/test_api_client.py \
+            tests/test_document_validation.py --junitxml=reports/ci/unit.xml
+
+      - name: Initialize isolated PostgreSQL and Redis
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          python scripts/configure.py
+          set -a
+          source .env
+          set +a
+          test "$EAAP_ENV" = development
+          test "$EAAP_INTEGRATION_MODE" = simulated
+          while IFS='=' read -r key value; do
+            case "$key" in
+              *PASSWORD|*KEY|*SECRET|*DSN)
+                printf '::add-mask::%s\n' "$value" ;;
+            esac
+          done < .env
+          docker compose config --quiet
+          docker compose up -d --wait postgres redis
+          test "$(docker compose exec -T redis redis-cli ping | tr -d '\r')" = PONG
+          python -m database.init_roles
+          python -m database.migrate
+          python -m database.migrate
+          python scripts/seed_demo.py
+          export EAAP_CHECKPOINT_SETUP_DSN="${EAAP_CHECKPOINT_SETUP_DSN/@postgres:/@127.0.0.1:}"
+          python -m database.setup_checkpoints
+
+      - name: Verify database registration and concurrent ownership
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          set -a
+          source .env
+          set +a
+          export EAAP_ACCEPTANCE_ISOLATED=yes
+          # Administrator DSN is used only for fixture cleanup in this fresh test DB.
+          export EAAP_TEST_DSN="$EAAP_MIGRATION_DSN"
+          python -m pytest -q tests/test_db_boundaries.py \
+            --junitxml=reports/ci/database.xml
+
+      - name: Build gateway and verify actual HTTP intake
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          set -a
+          source .env
+          set +a
+          export EAAP_ACCEPTANCE_ISOLATED=yes
+          export EAAP_TEST_DSN="$EAAP_MIGRATION_DSN"
+          export EAAP_ACCEPTANCE_URL=http://127.0.0.1:8000
+          docker compose up -d --build --wait gateway
+          curl --fail --silent --show-error "$EAAP_ACCEPTANCE_URL/ready"
+          python -m pytest -q \
+            tests/acceptance/test_production.py::test_lead_intake \
+            tests/acceptance/test_production.py::test_concurrent_duplicates \
+            tests/acceptance/test_production.py::test_unauthorized_intake \
+            --junitxml=reports/ci/gateway.xml
+
+      - name: Reject skipped or incomplete test evidence
+        working-directory: eaap-validation/eaap-companion
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+
+          for name, expected in (("unit", 13), ("database", 1), ("gateway", 3)):
+              path = Path("reports/ci") / f"{name}.xml"
+              cases = ET.parse(path).findall(".//testcase")
+              if len(cases) != expected:
+                  raise SystemExit(f"{name}: incomplete test evidence")
+              if len({(x.get("classname"), x.get("name")) for x in cases}) != expected:
+                  raise SystemExit(f"{name}: duplicate test evidence")
+              for case in cases:
+                  if any(case.find(tag) is not None for tag in ("skipped", "failure", "error")):
+                      raise SystemExit(f"{name}: failed or skipped test")
+          print("All selected isolated tests passed. Live acceptance is still pending.")
+          PY
+
+      - name: Show service status on failure
+        if: failure()
+        run: |
+          cd "$GITHUB_WORKSPACE/eaap-validation/eaap-companion" || exit 0
+          if [ -f .env ]; then
+            docker compose ps -a
+          fi
+
+      - name: Retain test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eaap-v0.9.0-isolated-verification
+          path: eaap-validation/eaap-companion/reports/ci/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Remove temporary test infrastructure
+        if: always()
+        run: |
+          cd "$GITHUB_WORKSPACE/eaap-validation/eaap-companion" || exit 0
+          if [ -f .env ]; then
+            docker compose down -v --remove-orphans
+          fi
+
