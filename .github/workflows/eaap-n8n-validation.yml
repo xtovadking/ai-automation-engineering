@@ -111,6 +111,7 @@ jobs:
               "tested_n8n_version": os.environ["EAAP_N8N_TEST_VERSION"],
               "n8n_image_digests": digest,
               "mode": "simulated",
+              "staged_import_compatibility": ["workflow IDs", "workflow version IDs", "credential IDs", "webhook ID"],
               "github_run_id": os.environ["GITHUB_RUN_ID"],
               "github_sha": os.environ["GITHUB_SHA"],
           }
@@ -148,6 +149,7 @@ jobs:
           ]
           (directory / "credentials.json").write_text(json.dumps(credentials))
           target = {}
+          webhooks = []
           for path in sorted(Path("workflows/n8n").glob("*.json")):
               workflow = json.loads(path.read_text())
               assert not workflow["active"]
@@ -155,11 +157,28 @@ jobs:
               workflow["versionId"] = str(uuid5(NAMESPACE_URL, "version:" + workflow["name"]))
               target[workflow["name"]] = workflow["id"]
               for node in workflow["nodes"]:
+                  # The published v0.9.0 Webhook node lacks this editor-generated metadata.
+                  # Without it, n8n registers a legacy workflow/node-prefixed URL.
+                  if node["type"] == "n8n-nodes-base.webhook":
+                      if not node.get("webhookId"):
+                          node["webhookId"] = str(uuid5(NAMESPACE_URL,
+                              "webhook:" + workflow["name"] + ":" + node["id"]))
+                      webhooks.append({
+                          "workflow_id": workflow["id"],
+                          "node": node["name"],
+                          "webhook_id": node["webhookId"],
+                          "method": node["parameters"]["httpMethod"],
+                          "path": node["parameters"]["path"],
+                      })
                   for credential in node.get("credentials", {}).values():
                       credential["id"] = ids[credential["name"]]
               (directory / "workflows" / path.name).write_text(json.dumps(workflow))
           assert len(target) == 12
+          assert len(webhooks) == 1, "Unexpected number of published webhook nodes"
+          assert webhooks[0]["workflow_id"] == target["lead_intake"]
+          assert webhooks[0]["path"] == "eaap/v1/leads" and webhooks[0]["method"] == "POST"
           Path("reports/n8n-ci/import-targets.json").write_text(json.dumps(target, indent=2))
+          Path("reports/n8n-ci/expected-webhooks.json").write_text(json.dumps(webhooks, indent=2))
           # The staged credentials contain temporary synthetic secrets only.
           # Keep them outside reports, and allow the unprivileged container to read them.
           (directory / "credentials.json").chmod(0o644)
@@ -193,12 +212,29 @@ jobs:
                     ON h."versionId" = w."versionId"
                   ORDER BY w.name
               """).fetchall()
+              # Verify the metadata survived import in both the workflow entity and its version history.
+              webhook = json.loads((root / "expected-webhooks.json").read_text())[0]
+              copies = db.execute("""
+                  SELECT w.nodes, h.nodes
+                  FROM workflow_entity w
+                  JOIN workflow_history h ON h."versionId" = w."versionId"
+                  WHERE w.id = %s
+              """, (webhook["workflow_id"],)).fetchall()
           (root / "workflow-version-history.json").write_text(json.dumps(rows, default=str, indent=2))
           assert len(rows) == 12, f"Expected 12 imported workflows, found {len(rows)}"
           assert {r[1]: r[0] for r in rows} == expected, "Imported workflow IDs do not match"
           invalid = [r[1] for r in rows if r[2] or not r[3] or r[4] is not None or r[5] != r[0]]
           assert not invalid, "Missing or invalid imported workflow history: " + ", ".join(invalid)
           print("All 12 workflows have valid version history and remain inactive.")
+          assert len(copies) == 1, "Lead webhook version is missing"
+          for node_data in copies[0]:
+              nodes = json.loads(node_data) if isinstance(node_data, str) else node_data
+              matches = [n for n in nodes if n["name"] == webhook["node"]]
+              assert len(matches) == 1 and matches[0].get("webhookId") == webhook["webhook_id"], "Webhook identity missing after import"
+              assert matches[0]["parameters"]["path"] == webhook["path"]
+              assert matches[0]["parameters"]["httpMethod"] == webhook["method"]
+              assert matches[0]["parameters"]["authentication"] == "headerAuth"
+          print("Lead webhook identity and authentication configuration verified in both stored versions.")
           PY
 
       - name: Start and verify gateway
@@ -313,8 +349,25 @@ jobs:
               "lead_intake", "business_orchestrator"}, "Unexpected active workflows"
           evidence("workflow-imports", imported)
 
+          # A green activation flag/health endpoint is not proof of webhook registration.
+          # Verify the actual persisted registration before sending a business event.
+          webhook = json.loads((directory / "expected-webhooks.json").read_text())[0]
+          wanted = (webhook["workflow_id"], webhook["node"], webhook["method"], webhook["path"])
+          deadline = time.monotonic() + 30
+          while True:
+              registrations = query(
+                  'SELECT "workflowId",node,method,"webhookPath" FROM webhook_entity ORDER BY "workflowId",node,method,"webhookPath"',
+                  connection=n8n_dsn)
+              if registrations == [wanted] or time.monotonic() >= deadline:
+                  break
+              time.sleep(2)
+          (directory / "webhook-registrations.json").write_text(json.dumps(registrations, default=str, indent=2))
+          assert registrations == [wanted], f"Unexpected persisted webhook registrations: {registrations!r}"
+          print("Production lead webhook registration verified: POST /webhook/" + webhook["path"])
+
           forbidden = {**fixture, "event_id": "evt-n8n-unauthorized"}
           r = httpx.post(endpoint, json=forbidden, timeout=30)
+          (directory / "unauthorized-http-status.json").write_text(json.dumps({"status": r.status_code}))
           assert r.status_code in (401,403), f"Unexpected unauthorized response: {r.status_code}"
           assert query("SELECT count(*) FROM business_events WHERE event_id=%s",
                        (forbidden["event_id"],)) == [(0,)]
