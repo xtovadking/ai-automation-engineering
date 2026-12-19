@@ -22,23 +22,26 @@ Official companion repository for **AI Automation Engineering** by **Xto Vadking
 
 ## Download
 
-Download the EAAP companion package from the [Releases](https://github.com/xtovadking/ai-automation-engineering/releases) section.
+Download the [EAAP v0.9.1 Companion Package](https://github.com/xtovadking/ai-automation-engineering/releases/tag/v0.9.1).
 
-Extract the archive and follow the included README.md for setup instructions.
+Extract the archive and follow the included README.md
+for setup instructions.
 
 ## Implementation Status
 
-Release v0.9.0 has successfully passed local validation
-and isolated integration testing through GitHub Actions.
+EAAP v0.9.1 has successfully passed isolated automated
+testing and distributed n8n integration verification.
 
-- 32 automated tests passed.
-- Zero test failures, errors, or skipped tests.
-- PostgreSQL, Redis, and FastAPI infrastructure verified.
-- Concurrent event registration, duplicate prevention,
-  and unauthorized request rejection verified.
+- 28 automated tests passed.
+- All 12 n8n workflow imports verified.
+- Distributed worker execution verified.
+- Persistent idempotency and authorization verified.
+- Simulated AI and CRM business lifecycle verified.
 
-Full live third-party integration and production
-acceptance testing remain pending.
+[View Verification Results](https://github.com/xtovadking/ai-automation-engineering/actions/runs/50502266632)
+
+Full live third-party integration and production acceptance
+testing remain pending.
 
 ## Copyright
 
