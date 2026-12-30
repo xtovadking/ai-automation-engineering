@@ -27,6 +27,14 @@ Download the [EAAP v0.9.1 Companion Package](https://github.com/xtovadking/ai-au
 Extract the archive and follow the included README.md
 for setup instructions.
 
+## Optional XTOV AI Agent Skill
+
+For readers who want AI-assisted workflow design, **[XTOV Automation Workflow Architect](https://www.agensi.io/skills/xtov-automation-workflow-architect)** is a separate paid skill available on Agensi. It helps turn automation requirements into structured blueprints, candidate platform mappings for n8n, Make, Zapier, Python and MCP, approval controls, recovery plans, and acceptance tests.
+
+The skill includes an optional offline structural validator and a synthetic workflow example. It is a design and validation assistant, not a live workflow deployment service. Purchasing it is not required to use this repository or its companion package.
+
+[Explore the skill and public example on Agensi](https://www.agensi.io/skills/xtov-automation-workflow-architect).
+
 ## Implementation Status
 
 EAAP v0.9.1 has successfully passed isolated automated
