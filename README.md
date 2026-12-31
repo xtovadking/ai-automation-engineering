@@ -54,3 +54,9 @@ testing remain pending.
 ## Copyright
 
 Copyright © 2026 Xto Vadking. All rights reserved.
+
+## XTOV Engineering Newsletter
+
+Build Better AI Systems. Join our free weekly newsletter for practical AI engineering, intelligent automation, data engineering, AI agents, and production-ready systems.
+
+**[Subscribe for free](https://xtov-engineering.kit.com/newsletter)** · [Visit the newsletter website](https://xtov-engineering.kit.com/profile)
